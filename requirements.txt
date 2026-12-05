@@ -1,0 +1,4 @@
+# Direct third-party dependency imported by agy_bridge_mcp.py (Python 3.10+)
+# Verified on local py310 environment:
+#   mcp==1.30.0 (with starlette==0.52.1, uvicorn==0.48.0, pydantic==2.13.4, httpx==0.28.1, anyio==4.13.0, sse-starlette==3.5.1)
+mcp>=1.30.0,<2.0.0

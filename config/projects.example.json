@@ -1,0 +1,16 @@
+{
+  "projects": {
+    "my-demo-app": {
+      "path": "D:/agy-workspace/my-demo-app",
+      "description": "示例项目：通过 create_project 自动创建并纳入统一工作区管理",
+      "default_model": "gemini-4-hydrogen-high",
+      "skip_permissions": true
+    },
+    "existing-backend-service": {
+      "path": "D:/projects/existing-backend-service",
+      "description": "工作区之外的已有本地项目登记示例（需显式配置路径与权限策略）",
+      "default_model": "gemini-4-hydrogen-high",
+      "skip_permissions": false
+    }
+  }
+}
