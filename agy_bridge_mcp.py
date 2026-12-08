@@ -1,9 +1,12 @@
+import difflib
+import fnmatch
 import json
 import os
 import re
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -77,6 +80,17 @@ ALLOWED_MODELS = {
 # True  = 附加 --dangerously-skip-permissions（无头模式需要直接写文件或执行命令时使用；刻意不暴露为云端 MCP 参数）
 WORKSPACE_DEFAULT_SKIP_PERMISSIONS = _env_bool("AGY_DEFAULT_SKIP_PERMISSIONS", True)
 
+# 轻量化“快通道”（Fast-Path）配置（安全默认关闭，需在 projects.json 按项目或通过环境变量显式启用）
+DEFAULT_ALLOW_FAST_WRITE = _env_bool("AGY_DEFAULT_ALLOW_FAST_WRITE", False)
+DEFAULT_ALLOW_FAST_EXEC = _env_bool("AGY_DEFAULT_ALLOW_FAST_EXEC", False)
+DEFAULT_FAST_EXEC_ALLOWLIST = ["git", "pytest", "ruff", "gh", "python"]
+FAST_PYTHON_EXE = os.environ.get("AGY_FAST_PYTHON_EXE", "").strip() or sys.executable
+FAST_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build"}
+MAX_FAST_WRITE_BYTES = 100 * 1024
+MAX_FAST_SEARCH_FILE_BYTES = 512 * 1024
+MAX_QUICK_CMD_OUTPUT_CHARS = 12000
+MAX_QUICK_CMD_TIMEOUT = 25
+
 # 监听地址、端口与高熵路径密钥（强烈建议通过环境变量 MCP_SECRET_PATH 固定）
 HOST = os.environ.get("AGY_BRIDGE_HOST", "127.0.0.1").strip() or "127.0.0.1"
 PORT = int(os.environ.get("AGY_BRIDGE_PORT") or os.environ.get("MCP_PORT") or "8765")
@@ -99,6 +113,9 @@ class ProjectConfig:
     default_model: str = DEFAULT_MODEL
     skip_permissions: bool = WORKSPACE_DEFAULT_SKIP_PERMISSIONS
     managed_in_workspace: bool = False
+    allow_fast_write: bool = DEFAULT_ALLOW_FAST_WRITE
+    allow_fast_exec: bool = DEFAULT_ALLOW_FAST_EXEC
+    fast_exec_allowlist: list[str] = field(default_factory=lambda: list(DEFAULT_FAST_EXEC_ALLOWLIST))
 
 
 @dataclass
@@ -128,6 +145,57 @@ CONFIG_LOCK = threading.Lock()
 
 def _is_within(target: Path, root: Path) -> bool:
     return target == root or root in target.parents
+
+
+def _normalize_allowlist(raw_val: object) -> list[str]:
+    if isinstance(raw_val, list):
+        return [str(item).strip().lower() for item in raw_val if str(item).strip()]
+    return list(DEFAULT_FAST_EXEC_ALLOWLIST)
+
+
+def _safe_resolve_file(proj: ProjectConfig, base: Path, relative_path: str) -> Path:
+    """解析工作区内文件路径并拦截路径越界、.git 目录与敏感 .env 文件。"""
+    clean_rel = (relative_path or "").strip()
+    if not clean_rel:
+        raise ValueError("文件路径不能为空。")
+
+    proj_root = proj.root.resolve()
+    target = (base / clean_rel).resolve()
+    if not _is_within(target, proj_root):
+        raise ValueError(f"文件路径越界：{target} 不在项目 '{proj.name}' 根目录 {proj_root} 内。")
+
+    rel_parts = target.relative_to(proj_root).parts
+    if any(part.lower() == ".git" for part in rel_parts):
+        raise ValueError(f"禁止访问或修改 Git 内部路径：{target.relative_to(proj_root).as_posix()}")
+
+    fname = target.name.lower()
+    if (fname == ".env" or fname.startswith(".env.")) and fname not in {".env.example", ".env.sample"}:
+        raise ValueError(f"禁止直接读写敏感环境文件：{target.name}（仅允许 .env.example 与 .env.sample）。")
+
+    return target
+
+
+def _truncate_text(text: str | bytes | None, max_chars: int) -> str:
+    if text is None:
+        return ""
+    s = text.decode("utf-8", errors="replace") if isinstance(text, bytes) else text
+    if len(s) > max_chars:
+        return s[:max_chars] + f"\n\n... (已截断，总长度 {len(s)} 字符)"
+    return s
+
+
+def _build_unified_diff(old_text: str, new_text: str, rel_posix: str, max_chars: int = 6000) -> str:
+    diff_text = "".join(
+        difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"a/{rel_posix}",
+            tofile=f"b/{rel_posix}",
+        )
+    )
+    if len(diff_text) > max_chars:
+        return diff_text[:max_chars] + f"\n... (diff 已截断，总长度 {len(diff_text)} 字符)"
+    return diff_text
 
 
 def _validate_project_name(name: str) -> str:
@@ -185,6 +253,9 @@ def _load_projects() -> dict[str, ProjectConfig]:
             default_model=model,
             skip_permissions=bool(cfg.get("skip_permissions", WORKSPACE_DEFAULT_SKIP_PERMISSIONS)),
             managed_in_workspace=_is_within(root, WORKSPACE_ROOT),
+            allow_fast_write=bool(cfg.get("allow_fast_write", DEFAULT_ALLOW_FAST_WRITE)),
+            allow_fast_exec=bool(cfg.get("allow_fast_exec", DEFAULT_ALLOW_FAST_EXEC)),
+            fast_exec_allowlist=_normalize_allowlist(cfg.get("fast_exec_allowlist")),
         )
         registered_roots.add(root)
 
@@ -203,6 +274,9 @@ def _load_projects() -> dict[str, ProjectConfig]:
                 default_model=DEFAULT_MODEL,
                 skip_permissions=WORKSPACE_DEFAULT_SKIP_PERMISSIONS,
                 managed_in_workspace=True,
+                allow_fast_write=DEFAULT_ALLOW_FAST_WRITE,
+                allow_fast_exec=DEFAULT_ALLOW_FAST_EXEC,
+                fast_exec_allowlist=list(DEFAULT_FAST_EXEC_ALLOWLIST),
             )
 
     return projects
@@ -332,13 +406,13 @@ def _run_job_thread(job: JobState, resume_conversation_id: str) -> None:
 mcp = FastMCP(
     name="agy-hydrogen-bridge",
     instructions=(
-        "你负责架构规划、任务拆解与最终验收；本地代码编写与命令执行统一委派给后端的 Antigravity Hydrogen 代理。"
+        "你负责架构规划、任务拆解与最终验收；支持快慢双通道协同工作。"
         f"工作区总目录位于 {WORKSPACE_ROOT}。"
         "标准工作流："
         "1) 当用户要求新建项目时，先调用 create_project(name=..., description=...) 在工作区下建立专属英文短横线命名目录；"
-        "2) 操作已有项目前可调用 list_projects 查看项目列表，并用 inspect_workspace 了解现状；"
-        "3) 拟定明确实施方案后调用 submit_hydrogen_task(project=..., prompt=...) 异步派发给 Hydrogen；"
-        "4) 调用 get_task_result 轮询等待完成；"
+        "2) 操作已有项目前可调用 list_projects 查看项目列表与快通道权限，并用 inspect_workspace / search_workspace 了解现状；"
+        "3) 快通道（同步轻量操作）：仅在简单定点检索、小范围单文件精确修改（需项目开启 allow_fast_write）或白名单短命令验证（需项目开启 allow_fast_exec，<=25s）时，直接调用 search_workspace / edit_workspace_file / run_quick_command；"
+        "4) 慢通道（异步重型开发）：多文件改造、复杂功能实现、长时测试或需要独立思考的工程任务，拟定明确方案后调用 submit_hydrogen_task(project=..., prompt=...) 派发给本地 Hydrogen，并用 get_task_result 轮询等待完成；"
         "5) 用 inspect_workspace 的 git_status / git_diff / read_file 验收，如需修改可传入返回的 conversation_id 续接返工。"
     ),
     host=HOST,
@@ -371,6 +445,9 @@ def list_projects() -> dict:
                 "description": p.description,
                 "default_model": p.default_model,
                 "skip_permissions": p.skip_permissions,
+                "allow_fast_write": p.allow_fast_write,
+                "allow_fast_exec": p.allow_fast_exec,
+                "fast_exec_allowlist": list(p.fast_exec_allowlist),
             }
             for p in projects.values()
         ],
@@ -430,6 +507,9 @@ def create_project(
             "description": description.strip(),
             "default_model": selected_model,
             "skip_permissions": WORKSPACE_DEFAULT_SKIP_PERMISSIONS,
+            "allow_fast_write": DEFAULT_ALLOW_FAST_WRITE,
+            "allow_fast_exec": DEFAULT_ALLOW_FAST_EXEC,
+            "fast_exec_allowlist": list(DEFAULT_FAST_EXEC_ALLOWLIST),
         }
         _write_config_raw(raw)
 
@@ -439,6 +519,9 @@ def create_project(
         "description": description.strip(),
         "default_model": selected_model,
         "skip_permissions": WORKSPACE_DEFAULT_SKIP_PERMISSIONS,
+        "allow_fast_write": DEFAULT_ALLOW_FAST_WRITE,
+        "allow_fast_exec": DEFAULT_ALLOW_FAST_EXEC,
+        "fast_exec_allowlist": list(DEFAULT_FAST_EXEC_ALLOWLIST),
         "git": git_status_msg,
         "message": f"项目目录已创建并注册，接下来可直接对 project='{clean_name}' 调用 submit_hydrogen_task。",
     }
@@ -511,6 +594,384 @@ def inspect_workspace(
     if len(output) > max_chars:
         return output[:max_chars] + f"\n\n... (已截断，总长度 {len(output)} 字符)"
     return output
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+def search_workspace(
+    project: str,
+    query: str,
+    glob: str = "*",
+    is_regex: bool = False,
+    subdir: str = "",
+    max_results: int = 60,
+) -> dict:
+    """快通道只读检索：在项目工作区内按文本或正则搜索文件内容，自动跳过大文件、二进制与常见依赖/缓存目录。"""
+    if not query:
+        raise ValueError("检索关键词 query 不能为空。")
+
+    proj, base = _resolve_project_workdir(project, subdir)
+    proj_root = proj.root.resolve()
+    if any(part.lower() == ".git" for part in base.relative_to(proj_root).parts):
+        raise ValueError("禁止在 .git 内部目录执行检索。")
+
+    compiled_re: re.Pattern[str] | None = None
+    if is_regex:
+        try:
+            compiled_re = re.compile(query)
+        except re.error as exc:
+            raise ValueError(f"无效的正则表达式 '{query}'：{exc}") from exc
+
+    limit = max(1, min(int(max_results), 200))
+    glob_pattern = (glob or "*").strip() or "*"
+    norm_glob = glob_pattern.replace("\\", "/")
+    use_path_match = "/" in norm_glob
+
+    matches: list[dict] = []
+    truncated = False
+
+    for root, dirs, files in os.walk(base, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in FAST_SKIP_DIRS)
+        for fname in sorted(files):
+            file_path = Path(root) / fname
+            if file_path.is_symlink():
+                resolved_file = file_path.resolve()
+                if not _is_within(resolved_file, proj_root):
+                    continue
+
+            rel_posix = file_path.relative_to(base).as_posix()
+            if use_path_match:
+                matched_glob = fnmatch.fnmatch(rel_posix, norm_glob)
+                if not matched_glob and norm_glob.startswith("**/"):
+                    matched_glob = fnmatch.fnmatch(rel_posix, norm_glob[3:])
+            else:
+                matched_glob = fnmatch.fnmatch(fname, norm_glob)
+            if not matched_glob:
+                continue
+
+            try:
+                if file_path.stat().st_size > MAX_FAST_SEARCH_FILE_BYTES:
+                    continue
+                raw_bytes = file_path.read_bytes()
+            except OSError:
+                continue
+
+            if b"\x00" in raw_bytes:
+                continue
+
+            text = raw_bytes.decode("utf-8", errors="replace")
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                hit = bool(compiled_re.search(line)) if compiled_re is not None else (query in line)
+                if not hit:
+                    continue
+                if len(matches) >= limit:
+                    truncated = True
+                    break
+                matches.append(
+                    {
+                        "file": rel_posix,
+                        "line": line_no,
+                        "text": line[:240],
+                    }
+                )
+            if truncated:
+                break
+        if truncated:
+            break
+
+    return {
+        "project": proj.name,
+        "workdir": str(base),
+        "query": query,
+        "truncated": truncated,
+        "count": len(matches),
+        "matches": matches,
+    }
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
+)
+def edit_workspace_file(
+    project: str,
+    path: str,
+    mode: Literal["patch", "write", "delete"] = "patch",
+    old_text: str = "",
+    new_text: str = "",
+    content: str = "",
+    replace_all: bool = False,
+    subdir: str = "",
+) -> dict:
+    """快通道文件编辑：支持 patch（精确替换）、write（新建/覆盖，上限 100KB）与 delete（仅删普通文件）。"""
+    proj, base = _resolve_project_workdir(project, subdir)
+    if not proj.allow_fast_write:
+        return {
+            "ok": False,
+            "project": proj.name,
+            "path": path,
+            "mode": mode,
+            "error": (
+                f"项目 '{proj.name}' 未开启快通道写权限 (allow_fast_write=False)。"
+                f"请在 {PROJECTS_CONFIG_FILE} 中开启 \"allow_fast_write\": true 后重试，"
+                "或改用 submit_hydrogen_task 派发任务。"
+            ),
+        }
+
+    try:
+        target = _safe_resolve_file(proj, base, path)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "project": proj.name,
+            "path": path,
+            "mode": mode,
+            "error": str(exc),
+        }
+
+    rel_posix = target.relative_to(proj.root.resolve()).as_posix()
+
+    if mode == "delete":
+        if not target.exists() or not target.is_file():
+            return {
+                "ok": False,
+                "project": proj.name,
+                "path": rel_posix,
+                "mode": mode,
+                "error": f"目标不存在或不是普通文件，无法删除：{rel_posix}",
+            }
+        target.unlink()
+        return {
+            "ok": True,
+            "project": proj.name,
+            "path": rel_posix,
+            "mode": mode,
+            "deleted": True,
+        }
+
+    if mode == "write":
+        if target.exists() and target.is_dir():
+            return {
+                "ok": False,
+                "project": proj.name,
+                "path": rel_posix,
+                "mode": mode,
+                "error": f"目标路径是目录，无法覆盖写入：{rel_posix}",
+            }
+        encoded = content.encode("utf-8")
+        if len(encoded) > MAX_FAST_WRITE_BYTES:
+            return {
+                "ok": False,
+                "project": proj.name,
+                "path": rel_posix,
+                "mode": mode,
+                "error": (
+                    f"写入内容大小为 {len(encoded)} 字节，超过快通道单文件上限 "
+                    f"{MAX_FAST_WRITE_BYTES} 字节（100KB），请改用 submit_hydrogen_task。"
+                ),
+            }
+        created = not target.exists()
+        before_text = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(encoded)
+        return {
+            "ok": True,
+            "project": proj.name,
+            "path": rel_posix,
+            "mode": mode,
+            "created": created,
+            "bytes_written": len(encoded),
+            "diff": _build_unified_diff(before_text, content, rel_posix),
+        }
+
+    if mode == "patch":
+        if not old_text:
+            return {
+                "ok": False,
+                "project": proj.name,
+                "path": rel_posix,
+                "mode": mode,
+                "error": "patch 模式下 old_text 不能为空。",
+            }
+        if not target.exists() or not target.is_file():
+            return {
+                "ok": False,
+                "project": proj.name,
+                "path": rel_posix,
+                "mode": mode,
+                "error": f"待修改文件不存在或不是普通文件：{rel_posix}",
+            }
+        before_text = target.read_text(encoding="utf-8", errors="replace")
+        hits = before_text.count(old_text)
+        if hits == 0:
+            return {
+                "ok": False,
+                "project": proj.name,
+                "path": rel_posix,
+                "mode": mode,
+                "error": f"未在 {rel_posix} 中找到匹配的 old_text，已取消修改。",
+            }
+        if hits > 1 and not replace_all:
+            return {
+                "ok": False,
+                "project": proj.name,
+                "path": rel_posix,
+                "mode": mode,
+                "error": (
+                    f"old_text 在 {rel_posix} 中共命中 {hits} 次（非唯一命中），已拒绝修改。"
+                    "请补充更多上下文使其唯一，或设置 replace_all=True。"
+                ),
+            }
+        after_text = before_text.replace(old_text, new_text) if replace_all else before_text.replace(old_text, new_text, 1)
+        encoded = after_text.encode("utf-8")
+        if len(encoded) > MAX_FAST_WRITE_BYTES:
+            return {
+                "ok": False,
+                "project": proj.name,
+                "path": rel_posix,
+                "mode": mode,
+                "error": (
+                    f"修改后文件大小为 {len(encoded)} 字节，超过快通道单文件上限 "
+                    f"{MAX_FAST_WRITE_BYTES} 字节（100KB），请改用 submit_hydrogen_task。"
+                ),
+            }
+        target.write_bytes(encoded)
+        return {
+            "ok": True,
+            "project": proj.name,
+            "path": rel_posix,
+            "mode": mode,
+            "replacements": hits if replace_all else 1,
+            "diff": _build_unified_diff(before_text, after_text, rel_posix),
+        }
+
+    return {
+        "ok": False,
+        "project": proj.name,
+        "path": rel_posix,
+        "mode": mode,
+        "error": f"不支持的编辑模式：{mode}",
+    }
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
+)
+def run_quick_command(
+    project: str,
+    argv: list[str],
+    subdir: str = "",
+    timeout_seconds: int = 15,
+) -> dict:
+    """快通道命令执行：在项目目录以 shell=False 同步运行白名单短命令（上限 25 秒）。"""
+    proj, workdir = _resolve_project_workdir(project, subdir)
+    if not proj.allow_fast_exec:
+        return {
+            "ok": False,
+            "project": proj.name,
+            "workdir": str(workdir),
+            "error": (
+                f"项目 '{proj.name}' 未开启快通道命令执行权限 (allow_fast_exec=False)。"
+                f"请在 {PROJECTS_CONFIG_FILE} 中开启 \"allow_fast_exec\": true 后重试，"
+                "或改用 submit_hydrogen_task 派发执行。"
+            ),
+        }
+
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+        return {
+            "ok": False,
+            "project": proj.name,
+            "workdir": str(workdir),
+            "error": "argv 必须为非空字符串列表。",
+        }
+
+    raw_cmd = argv[0].strip()
+    if not raw_cmd:
+        return {
+            "ok": False,
+            "project": proj.name,
+            "workdir": str(workdir),
+            "error": "argv[0] 不能为空。",
+        }
+
+    if "/" in raw_cmd or "\\" in raw_cmd or ":" in raw_cmd:
+        return {
+            "ok": False,
+            "project": proj.name,
+            "workdir": str(workdir),
+            "error": f"禁止在 argv[0] 中包含路径分隔符或盘符：{raw_cmd}",
+        }
+
+    cmd_stem = Path(raw_cmd).stem.lower()
+    allowlist = {item.strip().lower() for item in proj.fast_exec_allowlist if item.strip()}
+    if cmd_stem not in allowlist:
+        return {
+            "ok": False,
+            "project": proj.name,
+            "workdir": str(workdir),
+            "error": f"命令 '{raw_cmd}' 不在项目允许白名单 {sorted(allowlist)} 中。",
+        }
+
+    exec_argv = [FAST_PYTHON_EXE, *argv[1:]] if cmd_stem in {"python", "python3"} else [raw_cmd, *argv[1:]]
+    timeout = max(1, min(int(timeout_seconds), MAX_QUICK_CMD_TIMEOUT))
+
+    try:
+        res = subprocess.run(
+            exec_argv,
+            shell=False,
+            cwd=str(workdir),
+            env=_build_agy_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "ok": False,
+            "timeout": True,
+            "project": proj.name,
+            "workdir": str(workdir),
+            "command": exec_argv,
+            "timeout_seconds": timeout,
+            "error": f"命令运行超过 {timeout} 秒已超时终止，建议改用 submit_hydrogen_task 异步执行。",
+            "stdout": _truncate_text(exc.stdout, MAX_QUICK_CMD_OUTPUT_CHARS),
+            "stderr": _truncate_text(exc.stderr, MAX_QUICK_CMD_OUTPUT_CHARS),
+        }
+    except FileNotFoundError:
+        return {
+            "ok": False,
+            "project": proj.name,
+            "workdir": str(workdir),
+            "command": exec_argv,
+            "error": f"未找到可执行命令 '{exec_argv[0]}'，请确认已安装并在 PATH 中可用。",
+        }
+
+    return {
+        "ok": res.returncode == 0,
+        "project": proj.name,
+        "workdir": str(workdir),
+        "command": exec_argv,
+        "exit_code": res.returncode,
+        "stdout": _truncate_text(res.stdout, MAX_QUICK_CMD_OUTPUT_CHARS),
+        "stderr": _truncate_text(res.stderr, MAX_QUICK_CMD_OUTPUT_CHARS),
+    }
 
 
 @mcp.tool(
@@ -628,9 +1089,13 @@ if __name__ == "__main__":
     print(f"工作区总目录 : {WORKSPACE_ROOT}")
     print(f"项目配置文件 : {PROJECTS_CONFIG_FILE}")
     print(f"新项目免审批 : {WORKSPACE_DEFAULT_SKIP_PERMISSIONS}")
+    print(f"快通道默认写 : {DEFAULT_ALLOW_FAST_WRITE}")
+    print(f"快通道默认执行: {DEFAULT_ALLOW_FAST_EXEC}")
+    print(f"快通道 Python: {FAST_PYTHON_EXE}")
     print(f"已加载项目数 : {len(loaded)}")
     for p in loaded.values():
         flag = "OK" if p.root.is_dir() else "目录不存在!"
-        print(f"  - {p.name:<18} -> {p.root} [{flag}]")
+        fast_flags = f"fast_w={p.allow_fast_write}, fast_x={p.allow_fast_exec}"
+        print(f"  - {p.name:<18} -> {p.root} [{flag}; {fast_flags}]")
     print("=" * 64)
     mcp.run(transport="streamable-http")

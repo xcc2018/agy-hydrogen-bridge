@@ -21,7 +21,33 @@ description: 双代理工程协作工作流：云端 Gemini Web (Neon) 负责架
 
 ---
 
-## 2. 标准五步协作流程
+## 2. 快慢双通道分流原则
+
+Bridge 提供**快通道（同步直达）**与**慢通道（Hydrogen 异步代理）**两类能力，执行前请先判断任务规模：
+
+1. **优先使用快通道（低延迟、省开销）的场景**：
+   - **只读检索**：用 `search_workspace` 定位符号、配置项或错误关键字（配合 `inspect_workspace` 阅读文件与 Git 状态）。
+   - **定点微调**（需目标项目 `allow_fast_write=True`）：用 `edit_workspace_file` 修改单个文件的小段代码（`mode="patch"`）、创建/覆盖不超过 100KB 的单文件（`mode="write"`）或清理冗余单文件（`mode="delete"`）。
+   - **短时校验**（需目标项目 `allow_fast_exec=True`）：用 `run_quick_command` 执行 25 秒内可完成的白名单命令（如 `["git", "status"]`、`["pytest", "tests/test_fast_path.py", "-q"]`、`["ruff", "check", "."]`、`["python", "-m", "py_compile", "app.py"]`）。
+2. **必须切换慢通道（`submit_hydrogen_task`）的场景**：
+   - 跨多文件联动改造、新功能开发、复杂调试或架构重构；
+   - 目标项目未开启 `allow_fast_write` / `allow_fast_exec`；
+   - 单文件写入超过 100KB，或命令需要不在白名单内的工具、或运行耗时超过 25 秒（遇到 `timeout=True` 时应立即改派 Hydrogen）。
+
+### 快通道工具使用规范
+- **`search_workspace(project, query, glob="*", is_regex=False, subdir="", max_results=60)`**：
+  - 自动跳过 `.git`、`.venv`、`node_modules`、`__pycache__` 等目录，以及 >512KB 文件与含 `\x00` 的二进制文件；
+  - 若 `glob` 含 `/` 或 `\` 则按 POSIX 相对路径匹配（如 `src/*.py`），否则按文件名匹配（如 `*.py`）；`max_results` 上限 200，单行截断 240 字符。
+- **`edit_workspace_file(project, path, mode="patch", old_text="", new_text="", content="", replace_all=False, subdir="")`**：
+  - 严禁触碰 `.git` 目录及 `.env` / `.env.*` 敏感文件（仅允许 `.env.example` 与 `.env.sample`）；
+  - `patch` 模式默认要求 `old_text` 唯一命中，若命中多次需补充上下文或显式设置 `replace_all=True`。
+- **`run_quick_command(project, argv, subdir="", timeout_seconds=15)`**：
+  - `argv` 必须为命令行参数数组（如 `["python", "-m", "pytest", "-q"]`），`argv[0]` 禁止包含 `/`、`\`、`:` 等路径符号，且命令名须在项目 `fast_exec_allowlist` 内；
+  - 传入 `python` / `python3` 时服务端会自动替换为 `FAST_PYTHON_EXE`，无需硬编码解释器路径。
+
+---
+
+## 3. 标准五步协作流程（慢通道任务）
 
 ### 第一步：确定目标项目（新建 vs 已有）
 1. **新建项目**：
@@ -59,12 +85,15 @@ description: 双代理工程协作工作流：云端 Gemini Web (Neon) 负责架
 
 ---
 
-## 3. 异常处理与使用注意事项
+## 4. 异常处理与使用注意事项
 
-1. **遇到空响应失败告警**：
+1. **快通道权限被拒或超限**：
+   - 若 `edit_workspace_file` 或 `run_quick_command` 返回 `allow_fast_write=False` / `allow_fast_exec=False`，应按分流原则改用 `submit_hydrogen_task` 派发 Hydrogen，或提示用户在 `config/projects.json` 按需为该项目开启对应开关；
+   - 若 `run_quick_command` 返回 `timeout=True`，说明命令在 25 秒内未完成，请立即改派 `submit_hydrogen_task` 异步执行。
+2. **遇到空响应失败告警**：
    若 `get_task_result` 返回 `status="failed"` 且提示 response 为空，通常是本地项目的 `skip_permissions` 未开启导致无头模式写文件被取消，请提示用户检查本地 `config/bridge.config.ps1` 或 `config/projects.json` 中的 `skip_permissions` 设置。
-2. **遇到了 `DEADLINE_EXCEEDED` 或连接失败**：
+3. **遇到了 `DEADLINE_EXCEEDED` 或连接失败**：
    提示用户查看本地控制台 `[MCP]` / `[TUNNEL]` 实时日志，确认 `scripts/start_bridge.bat` 正常运行且公网隧道存活。
-3. **Chat 模式 vs Task 模式**：
+4. **Chat 模式 vs Task 模式**：
    - **Chat 模式**：适合交互式方案讨论、逐步拆解与实时查看进度；
    - **Task 模式**（无人值守长任务）：需提前将 MCP 工具授权设为“始终允许”，并确保本地主机关闭自动休眠，避免任务中途因电脑休眠断联。
