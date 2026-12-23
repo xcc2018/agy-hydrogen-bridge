@@ -35,13 +35,22 @@ def _resolve_agy_exe() -> str:
     override = os.environ.get("AGY_EXE", "").strip()
     if override:
         return override
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    default_path = (
+        Path(local_app_data) / "agy" / "bin" / "agy.exe"
+        if local_app_data
+        else Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+    )
+    if os.name == "nt":
+        found_exe = shutil.which("agy.exe")
+        if found_exe:
+            return found_exe
+        if default_path.is_file():
+            return str(default_path)
     found = shutil.which("agy")
     if found:
         return found
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return str(Path(local_app_data) / "agy" / "bin" / "agy.exe")
-    return str(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
+    return str(default_path)
 
 
 # ======================== 基础配置区 ========================
@@ -83,6 +92,12 @@ ALLOWED_MODELS = {
 # False = 遵循 Antigravity 自身的 permissions 规则（更安全）
 # True  = 附加 --dangerously-skip-permissions（无头模式需要直接写文件或执行命令时使用；刻意不暴露为云端 MCP 参数）
 WORKSPACE_DEFAULT_SKIP_PERMISSIONS = _env_bool("AGY_DEFAULT_SKIP_PERMISSIONS", True)
+
+# 派发层无头模式安全约束前缀（默认开启，避免外置 MCP 触发无头权限自动拒绝）
+DISABLE_EXTERNAL_MCP_PROMPT = _env_bool("AGY_DISABLE_EXTERNAL_MCP_PROMPT", True)
+HEADLESS_BUILTIN_TOOLS_PREFIX = (
+    "【无头模式约束】仅允许使用本地内置文件读写与终端命令工具（如 git / gh / python），严禁调用任何本地外置 MCP 工具。"
+)
 
 # 轻量化“快通道”（Fast-Path）配置（安全默认关闭，需在 projects.json 按项目或通过环境变量显式启用）
 DEFAULT_ALLOW_FAST_WRITE = _env_bool("AGY_DEFAULT_ALLOW_FAST_WRITE", False)
@@ -323,11 +338,15 @@ def _build_agy_env() -> dict[str, str]:
     return env
 
 
-def _run_job_thread(job: JobState, resume_conversation_id: str) -> None:
+def _build_effective_prompt(prompt: str) -> str:
+    if DISABLE_EXTERNAL_MCP_PROMPT and HEADLESS_BUILTIN_TOOLS_PREFIX not in prompt:
+        return f"{HEADLESS_BUILTIN_TOOLS_PREFIX}\n\n{prompt}"
+    return prompt
+
+
+def _build_agy_cmd(job: JobState, resume_conversation_id: str = "") -> list[str]:
     cmd = [
         AGY_EXE,
-        "-p",
-        job.prompt,
         "--model",
         job.model,
         "--output-format",
@@ -337,6 +356,12 @@ def _run_job_thread(job: JobState, resume_conversation_id: str) -> None:
         cmd.extend(["--conversation", resume_conversation_id])
     if job.skip_permissions:
         cmd.append("--dangerously-skip-permissions")
+    cmd.extend(["-p", _build_effective_prompt(job.prompt)])
+    return cmd
+
+
+def _run_job_thread(job: JobState, resume_conversation_id: str) -> None:
+    cmd = _build_agy_cmd(job, resume_conversation_id)
 
     try:
         proc = subprocess.Popen(

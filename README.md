@@ -185,8 +185,9 @@ Copy-Item config\projects.example.json config\projects.json
 | `AGY_PROJECTS_CONFIG` | 项目登记 JSON 文件路径（兼容 `AGY_PROJECTS_FILE`） | `config/projects.json` |
 | `AGY_PROXY_URL` | 传递给子进程 `agy.exe` 的 HTTP 代理（可选） | `""`（直连） |
 | `AGY_DEFAULT_SKIP_PERMISSIONS` | 是否默认附加 `--dangerously-skip-permissions` | `true` |
+| `AGY_DISABLE_EXTERNAL_MCP_PROMPT` | 是否在派发无头任务时自动附加仅用本地内置工具、禁调外置 MCP 的安全约束前缀 | `true` |
 | `AGY_DEFAULT_ALLOW_FAST_WRITE` | 未单独配置的项目是否默认允许快通道写/删（`edit_workspace_file`） | `false` |
 | `AGY_DEFAULT_ALLOW_FAST_EXEC` | 未单独配置的项目是否默认允许快通道短命令（`run_quick_command`） | `false` |
 | `AGY_FAST_PYTHON_EXE` | `run_quick_command` 执行 `python` / `python3` 时替换的解释器路径 | 当前服务 `sys.executable` |
 | `AGY_DEFAULT_MODEL` | 默认执行模型（默认 Gemini Helium，向下兼容 Hydrogen） | `gemini-helium-high` |
-| `AGY_EXE` | `agy.exe` 可执行文件路径 | 自动从 `PATH` 或 `%LOCALAPPDATA%\agy\bin\agy.exe` 查找 |
+| `AGY_EXE` | `agy.exe` 可执行文件路径 | Windows 下自动优先解析 `agy.exe`（避免 `.CMD` 包装脚本截断多行 Prompt），再回退 `PATH` 与 `%LOCALAPPDATA%\agy\bin\agy.exe` |

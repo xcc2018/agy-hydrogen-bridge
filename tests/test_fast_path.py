@@ -345,6 +345,124 @@ class FastPathTestCase(unittest.TestCase):
         self.assertTrue(timeout_res.get("timeout"))
         self.assertIn("submit_hydrogen_task", timeout_res["error"])
 
+    # ---------------- _resolve_agy_exe / _build_effective_prompt / _build_agy_cmd ----------------
+
+    def test_resolve_agy_exe_precedence(self) -> None:
+        custom_exe = str(self.tmp_root / "custom" / "agy.exe")
+        which_exe = str(self.tmp_root / "bin" / "agy.exe")
+        which_cmd = str(self.tmp_root / "bin" / "agy.CMD")
+        local_app_data = self.tmp_root / "localappdata"
+        default_exe = local_app_data / "agy" / "bin" / "agy.exe"
+
+        # 1. AGY_EXE 环境变量优先级最高
+        with (
+            mock.patch.dict(bridge.os.environ, {"AGY_EXE": custom_exe, "LOCALAPPDATA": str(local_app_data)}),
+            mock.patch.object(bridge.shutil, "which", return_value=which_exe),
+        ):
+            self.assertEqual(bridge._resolve_agy_exe(), custom_exe)
+
+        # 2. Windows 下优先返回 shutil.which("agy.exe") 而非 agy.CMD
+        def fake_which_with_exe(name: str):
+            if name == "agy.exe":
+                return which_exe
+            if name == "agy":
+                return which_cmd
+            return None
+
+        with (
+            mock.patch.dict(bridge.os.environ, {"AGY_EXE": "", "LOCALAPPDATA": str(local_app_data)}),
+            mock.patch.object(bridge.os, "name", "nt"),
+            mock.patch.object(bridge.shutil, "which", side_effect=fake_which_with_exe),
+        ):
+            self.assertEqual(bridge._resolve_agy_exe(), which_exe)
+
+        # 3. Windows 下 which("agy.exe") 为 None 但 %LOCALAPPDATA%\agy\bin\agy.exe 存在时优先返回该 .exe
+        default_exe.parent.mkdir(parents=True, exist_ok=True)
+        default_exe.write_text("", encoding="utf-8")
+
+        def fake_which_only_cmd(name: str):
+            if name == "agy.exe":
+                return None
+            if name == "agy":
+                return which_cmd
+            return None
+
+        with (
+            mock.patch.dict(bridge.os.environ, {"AGY_EXE": "", "LOCALAPPDATA": str(local_app_data)}),
+            mock.patch.object(bridge.os, "name", "nt"),
+            mock.patch.object(bridge.shutil, "which", side_effect=fake_which_only_cmd),
+        ):
+            self.assertEqual(bridge._resolve_agy_exe(), str(default_exe))
+
+    def test_build_effective_prompt_and_agy_cmd(self) -> None:
+        raw_prompt = "第一行需求\n第二行需求\n第三行验收标准"
+
+        # 1. 默认附加安全前缀，且不会重复拼接
+        with mock.patch.object(bridge, "DISABLE_EXTERNAL_MCP_PROMPT", True):
+            effective = bridge._build_effective_prompt(raw_prompt)
+            self.assertEqual(effective, f"{bridge.HEADLESS_BUILTIN_TOOLS_PREFIX}\n\n{raw_prompt}")
+            self.assertEqual(bridge._build_effective_prompt(effective), effective)
+            self.assertEqual(effective.count(bridge.HEADLESS_BUILTIN_TOOLS_PREFIX), 1)
+
+        # 2. 关闭 DISABLE_EXTERNAL_MCP_PROMPT 时原样返回
+        with mock.patch.object(bridge, "DISABLE_EXTERNAL_MCP_PROMPT", False):
+            self.assertEqual(bridge._build_effective_prompt(raw_prompt), raw_prompt)
+
+        # 3. _build_agy_cmd 将所有选项参数置于 -p 之前，并保留多行 Prompt 与原始 job.prompt
+        job = bridge.JobState(
+            job_id="job123",
+            project="demo-rw",
+            workdir=str(self.proj_rw_dir),
+            model="gemini-helium-high",
+            prompt=raw_prompt,
+            skip_permissions=True,
+        )
+        fake_exe = r"C:\fake\agy.exe"
+        with (
+            mock.patch.object(bridge, "AGY_EXE", fake_exe),
+            mock.patch.object(bridge, "DISABLE_EXTERNAL_MCP_PROMPT", True),
+        ):
+            cmd = bridge._build_agy_cmd(job, resume_conversation_id="conv-abc")
+
+        self.assertEqual(
+            cmd[:-1],
+            [
+                fake_exe,
+                "--model",
+                "gemini-helium-high",
+                "--output-format",
+                "json",
+                "--conversation",
+                "conv-abc",
+                "--dangerously-skip-permissions",
+                "-p",
+            ],
+        )
+        p_index = cmd.index("-p")
+        for flag in ("--model", "--output-format", "--conversation", "--dangerously-skip-permissions"):
+            self.assertLess(cmd.index(flag), p_index)
+        self.assertEqual(cmd[-1], f"{bridge.HEADLESS_BUILTIN_TOOLS_PREFIX}\n\n{raw_prompt}")
+        self.assertEqual(job.prompt, raw_prompt)
+
+        # 4. 关闭前缀且无 resume_conversation_id / skip_permissions 时不附加多余选项与前缀
+        job_min = bridge.JobState(
+            job_id="job456",
+            project="demo-ro",
+            workdir=str(self.proj_ro_dir),
+            model="gemini-helium-high",
+            prompt=raw_prompt,
+            skip_permissions=False,
+        )
+        with (
+            mock.patch.object(bridge, "AGY_EXE", fake_exe),
+            mock.patch.object(bridge, "DISABLE_EXTERNAL_MCP_PROMPT", False),
+        ):
+            cmd_min = bridge._build_agy_cmd(job_min)
+        self.assertEqual(
+            cmd_min,
+            [fake_exe, "--model", "gemini-helium-high", "--output-format", "json", "-p", raw_prompt],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

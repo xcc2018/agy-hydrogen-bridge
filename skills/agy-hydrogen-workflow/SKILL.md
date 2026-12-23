@@ -61,8 +61,9 @@ Bridge 提供**快通道（同步直达）**与**慢通道（Hydrogen 异步代�
 调用 `submit_hydrogen_task(project="...", prompt="...")` 将具体编码任务派发给本地 Hydrogen：
 - **Prompt 编写规范**：
   1. 明确任务目标、需新建或修改的文件路径、接口契约与边界条件；
-  2. 若涉及 Python 项目，在 Prompt 中显式要求 Hydrogen 使用 `<PYTHON_310_EXE>` 运行测试与脚本（例如：`请使用 <PYTHON_310_EXE> 运行 pytest / py_compile 自测`），不要直接调用裸 `python`；
-  3. 要求 Hydrogen 在完成修改后**自行运行验证命令**，并在最终回复中简洁汇报修改的文件列表、验证命令与实测输出。
+  2. 明确约束仅允许使用本地内置文件读写与终端命令工具（如 `git` / `gh` / `python`），**严禁调用任何本地外置 MCP 工具**；
+  3. 若涉及 Python 项目，在 Prompt 中显式要求 Hydrogen 使用 `<PYTHON_310_EXE>` 运行测试与脚本（例如：`请使用 <PYTHON_310_EXE> 运行 pytest / py_compile 自测`），不要直接调用裸 `python`；
+  4. 要求 Hydrogen 在完成修改后**自行运行验证命令**，并在最终回复中简洁汇报修改的文件列表、验证命令与实测输出。
 - **模型选择**：
   - 常规开发任务保持默认 `gemini-helium-high`；
   - 复杂重构或疑难排查可显式传 `model="gemini-helium-xhigh"`；
@@ -93,8 +94,12 @@ Bridge 提供**快通道（同步直达）**与**慢通道（Hydrogen 异步代�
    - 若 `run_quick_command` 返回 `timeout=True`，说明命令在 25 秒内未完成，请立即改派 `submit_hydrogen_task` 异步执行。
 2. **遇到空响应失败告警**：
    若 `get_task_result` 返回 `status="failed"` 且提示 response 为空，通常是本地项目的 `skip_permissions` 未开启导致无头模式写文件被取消，请提示用户检查本地 `config/bridge.config.ps1` 或 `config/projects.json` 中的 `skip_permissions` 设置。
-3. **遇到了 `DEADLINE_EXCEEDED` 或连接失败**：
+3. **无头模式出现 `a tool required the "mcp" permission` 自动拒绝**：
+   `--dangerously-skip-permissions` 不会自动放行外置 `mcp` 权限，当无头会话尝试调用本地外置 MCP 工具时会被自动拒绝。通过服务端派发层默认开启的 `AGY_DISABLE_EXTERNAL_MCP_PROMPT` 与 Prompt 中禁调外置 MCP 的约束即可规避，无需放宽本机 `settings.json`。
+4. **Windows 下多行 Prompt 被截断（误命中 `agy.CMD` 包装脚本）**：
+   若通过 `.cmd`/`.bat` 批处理包装脚本启动 CLI，多行 Prompt 可能被 `cmd.exe` 截断。服务端现已自动优先解析真正的 `agy.exe`，如需覆盖可通过 `AGY_EXE` 环境变量显式指定 `agy.exe` 路径。
+5. **遇到了 `DEADLINE_EXCEEDED` 或连接失败**：
    提示用户查看本地控制台 `[MCP]` / `[TUNNEL]` 实时日志，确认 `scripts/start_bridge.bat` 正常运行且公网隧道存活。
-4. **Chat 模式 vs Task 模式**：
+6. **Chat 模式 vs Task 模式**：
    - **Chat 模式**：适合交互式方案讨论、逐步拆解与实时查看进度；
    - **Task 模式**（无人值守长任务）：需提前将 MCP 工具授权设为“始终允许”，并确保本地主机关闭自动休眠，避免任务中途因电脑休眠断联。
