@@ -66,9 +66,13 @@ PROJECTS_CONFIG_FILE = Path(
     or _DEFAULT_PROJECTS_CONFIG
 ).expanduser().resolve()
 
-# 全局默认执行模型与允许切换的 Hydrogen 模型列表
-DEFAULT_MODEL = os.environ.get("AGY_DEFAULT_MODEL", "gemini-4-hydrogen-high").strip() or "gemini-4-hydrogen-high"
+# 全局默认执行模型与允许切换的模型列表（默认 Gemini Helium，同时向下兼容 Hydrogen）
+DEFAULT_MODEL = os.environ.get("AGY_DEFAULT_MODEL", "gemini-helium-high").strip() or "gemini-helium-high"
 ALLOWED_MODELS = {
+    "gemini-helium-high",
+    "gemini-helium-xhigh",
+    "gemini-helium-medium",
+    "gemini-helium-low",
     "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-xhigh",
     "gemini-4-hydrogen-medium",
@@ -989,7 +993,7 @@ def submit_hydrogen_task(
     model: str = "",
     conversation_id: str = "",
 ) -> dict:
-    """向指定项目目录异步派发一个由本地 Hydrogen 执行的任务，立即返回 job_id。"""
+    """向指定项目目录异步派发一个由本地 Antigravity 代理（默认 Gemini Helium，向下兼容 Hydrogen）执行的任务，立即返回 job_id。"""
     proj, workdir = _resolve_project_workdir(project, subdir)
     selected_model = model.strip() or proj.default_model
     if selected_model not in ALLOWED_MODELS:

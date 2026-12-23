@@ -78,9 +78,30 @@ class FastPathTestCase(unittest.TestCase):
         self.assertTrue(by_name["demo-rw"]["allow_fast_exec"])
 
         created = bridge.create_project(name="brand-new-app", description="test", init_git=False)
+        self.assertEqual(created["default_model"], "gemini-helium-high")
         self.assertFalse(created["allow_fast_write"])
         self.assertFalse(created["allow_fast_exec"])
         self.assertEqual(created["fast_exec_allowlist"], bridge.DEFAULT_FAST_EXEC_ALLOWLIST)
+
+        persisted = json.loads(self.config_file.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["projects"]["brand-new-app"]["default_model"], "gemini-helium-high")
+
+    def test_default_model_and_allowed_models(self) -> None:
+        self.assertEqual(bridge.DEFAULT_MODEL, "gemini-helium-high")
+        expected_helium = {
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+            "gemini-helium-medium",
+            "gemini-helium-low",
+        }
+        expected_hydrogen = {
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-low",
+        }
+        self.assertTrue(expected_helium.issubset(bridge.ALLOWED_MODELS))
+        self.assertTrue(expected_hydrogen.issubset(bridge.ALLOWED_MODELS))
 
     # ---------------- search_workspace ----------------
 

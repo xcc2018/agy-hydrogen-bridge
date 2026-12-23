@@ -64,8 +64,9 @@ Bridge 提供**快通道（同步直达）**与**慢通道（Hydrogen 异步代�
   2. 若涉及 Python 项目，在 Prompt 中显式要求 Hydrogen 使用 `<PYTHON_310_EXE>` 运行测试与脚本（例如：`请使用 <PYTHON_310_EXE> 运行 pytest / py_compile 自测`），不要直接调用裸 `python`；
   3. 要求 Hydrogen 在完成修改后**自行运行验证命令**，并在最终回复中简洁汇报修改的文件列表、验证命令与实测输出。
 - **模型选择**：
-  - 常规开发任务保持默认 `gemini-4-hydrogen-high`；
-  - 复杂重构或疑难排查可显式传 `model="gemini-4-hydrogen-xhigh"`。
+  - 常规开发任务保持默认 `gemini-helium-high`；
+  - 复杂重构或疑难排查可显式传 `model="gemini-helium-xhigh"`；
+  - 仍向下兼容显式指定 Hydrogen 模型（如 `gemini-4-hydrogen-high` / `gemini-4-hydrogen-xhigh`）。
 
 ### 第三步：轮询等待执行结果
 `submit_hydrogen_task` 会立即返回 `job_id`（防止云端 MCP 单次调用超过 20 秒触发 `DEADLINE_EXCEEDED`）：

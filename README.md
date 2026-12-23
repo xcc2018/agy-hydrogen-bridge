@@ -24,7 +24,7 @@ flowchart LR
 ## 核心特性
 
 1. **快慢双通道 9 大 MCP 工具协同**
-   - **慢通道（Hydrogen 异步代理）**：适合多文件开发、复杂重构、需求未完全定型或长耗时任务；由 `submit_hydrogen_task` 派发本地 Hydrogen 独立执行。
+   - **慢通道（异步代理，默认 Gemini Helium / 兼容 Hydrogen）**：适合多文件开发、复杂重构、需求未完全定型或长耗时任务；由 `submit_hydrogen_task` 派发本地 Antigravity 独立执行（默认执行模型已切换为 `gemini-helium-high`，同时向下兼容 `gemini-4-hydrogen-*`）。
    - **快通道（Bridge 同步直达）**：无需拉起完整无头代理会话，直接通过同步 MCP 工具完成高频轻量检索、定点单文件微调与短命令校验，显著降低延迟与 Token 开销。
 
    | 工具名称 | 通道 / 类型 | 核心职责 | 关键参数与安全设计 |
@@ -188,5 +188,5 @@ Copy-Item config\projects.example.json config\projects.json
 | `AGY_DEFAULT_ALLOW_FAST_WRITE` | 未单独配置的项目是否默认允许快通道写/删（`edit_workspace_file`） | `false` |
 | `AGY_DEFAULT_ALLOW_FAST_EXEC` | 未单独配置的项目是否默认允许快通道短命令（`run_quick_command`） | `false` |
 | `AGY_FAST_PYTHON_EXE` | `run_quick_command` 执行 `python` / `python3` 时替换的解释器路径 | 当前服务 `sys.executable` |
-| `AGY_DEFAULT_MODEL` | 默认执行模型 | `gemini-4-hydrogen-high` |
+| `AGY_DEFAULT_MODEL` | 默认执行模型（默认 Gemini Helium，向下兼容 Hydrogen） | `gemini-helium-high` |
 | `AGY_EXE` | `agy.exe` 可执行文件路径 | 自动从 `PATH` 或 `%LOCALAPPDATA%\agy\bin\agy.exe` 查找 |
